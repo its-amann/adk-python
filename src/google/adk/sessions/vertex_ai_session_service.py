@@ -20,6 +20,7 @@ import datetime
 import json
 import logging
 import re
+import threading
 from typing import Any
 from typing import TYPE_CHECKING
 
@@ -48,6 +49,7 @@ logger = logging.getLogger('google_adk.' + __name__)
 
 _COMPACTION_CUSTOM_METADATA_KEY = '_compaction'
 _USAGE_METADATA_CUSTOM_METADATA_KEY = '_usage_metadata'
+_APP_NAME_LOCK = threading.Lock()
 
 # The event fields the API carries under names of its own, which is all an
 # event keeps when raw_event is rejected. This mirrors the Event built by the
@@ -168,7 +170,12 @@ class VertexAiSessionService(BaseSessionService):
     Args:
       project: The project id of the project to use.
       location: The location of the project to use.
-      agent_engine_id: The resource ID of the agent engine to use.
+      agent_engine_id: The resource ID of the agent engine to use. When set,
+        the first session operation binds this service instance to its
+        app_name. Later operations with a different app_name raise ValueError.
+        Use a separate agent engine for each application: app_name does not
+        namespace sessions or user state within an engine, even across
+        separate service instances.
       express_mode_api_key: The API key to use for Express Mode. If not
         provided, the API key from the GOOGLE_API_KEY environment variable will
         be used. It will only be used if GOOGLE_GENAI_USE_ENTERPRISE is true. Do
@@ -185,6 +192,7 @@ class VertexAiSessionService(BaseSessionService):
     self._project = project
     self._location = location
     self._agent_engine_id = agent_engine_id
+    self._app_name: str | None = None
     self._express_mode_api_key = get_express_mode_api_key(
         project, location, express_mode_api_key
     )
@@ -449,6 +457,8 @@ class VertexAiSessionService(BaseSessionService):
     # them untouched instead of storing them in Agent Engine.
     if event.partial:
       return event
+    _validate_session_id(session.id)
+    reasoning_engine_id = self._get_reasoning_engine_id(session.app_name)
     # Apply temp-scoped state to the in-memory session and strip it from the
     # event before the remote append succeeds. Normal state and the event
     # itself are only applied to the session once the remote append succeeds,
@@ -456,9 +466,6 @@ class VertexAiSessionService(BaseSessionService):
     # re-apply state or duplicate the event.
     self._apply_temp_state(session, event)
     event = self._trim_temp_delta_state(event)
-
-    _validate_session_id(session.id)
-    reasoning_engine_id = self._get_reasoning_engine_id(session.app_name)
 
     # Build config (Monolithic approach)
     config: dict[str, Any] = {}
@@ -585,6 +592,17 @@ class VertexAiSessionService(BaseSessionService):
 
   def _get_reasoning_engine_id(self, app_name: str) -> str:
     if self._agent_engine_id:
+      # Keep the check and first binding atomic across event-loop threads.
+      with _APP_NAME_LOCK:
+        if self._app_name is None:
+          self._app_name = app_name
+        elif self._app_name != app_name:
+          raise ValueError(
+              'This VertexAiSessionService is bound to app_name'
+              f' {self._app_name!r}, not {app_name!r}. Agent engine'
+              f' {self._agent_engine_id!r} does not isolate applications.'
+              ' Use a separate agent engine and service for each app_name.'
+          )
       return self._agent_engine_id
 
     if app_name.isdigit():

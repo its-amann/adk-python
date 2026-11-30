@@ -12,11 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import datetime
 import decimal
 import json
 import re
+import threading
 import types
 from typing import Any
 from unittest import mock
@@ -651,6 +653,167 @@ def mock_get_api_client(mock_api_client_instance):
       return_value=mock_api_client_instance,
   ):
     yield
+
+
+@pytest.mark.usefixtures('mock_get_api_client')
+@pytest.mark.parametrize('first_app', ['app_a', ''])
+@pytest.mark.parametrize(
+    'operation', ['create', 'get', 'list', 'delete', 'append']
+)
+async def test_fixed_engine_rejects_other_app_without_side_effects(
+    mock_api_client_instance, first_app, operation
+):
+  """Another app cannot read, overwrite or delete the first app's sessions."""
+  service = mock_vertex_ai_session_service(agent_engine_id='123')
+  session = await service.create_session(
+      app_name=first_app, user_id='user', state={'user:language': 'fr'}
+  )
+  other_session = session.model_copy(update={'app_name': 'app_b'}, deep=True)
+  event = Event(
+      author='system',
+      actions=EventActions(
+          state_delta={'user:language': 'de', 'temp:language': 'de'}
+      ),
+  )
+  original_session = other_session.model_copy(deep=True)
+  original_event = event.model_copy(deep=True)
+  calls = list(mock_api_client_instance.sessions.mock_calls)
+
+  with pytest.raises(ValueError, match='separate agent engine'):
+    if operation == 'create':
+      await service.create_session(app_name='app_b', user_id='user')
+    elif operation == 'get':
+      await service.get_session(
+          app_name='app_b', user_id='user', session_id=session.id
+      )
+    elif operation == 'list':
+      await service.list_sessions(app_name='app_b', user_id='user')
+    elif operation == 'delete':
+      await service.delete_session(
+          app_name='app_b', user_id='user', session_id=session.id
+      )
+    else:
+      await service.append_event(other_session, event)
+
+  assert mock_api_client_instance.sessions.mock_calls == calls
+  assert other_session == original_session
+  assert event == original_event
+  loaded = await service.get_session(
+      app_name=first_app, user_id='user', session_id=session.id
+  )
+  assert loaded.state['user:language'] == 'fr'
+
+
+@pytest.mark.usefixtures('mock_get_api_client')
+@pytest.mark.parametrize('operation', ['get', 'list', 'delete', 'append'])
+async def test_fixed_engine_binds_on_first_access(operation):
+  """Existing sessions also bind the service without creating a new session."""
+  service = mock_vertex_ai_session_service(agent_engine_id='123')
+  if operation == 'get':
+    await service.get_session(app_name='app_a', user_id='user', session_id='1')
+  elif operation == 'list':
+    await service.list_sessions(app_name='app_a', user_id='user')
+  elif operation == 'delete':
+    await service.delete_session(
+        app_name='app_a', user_id='user', session_id='1'
+    )
+  else:
+    await service.append_event(
+        Session(app_name='app_a', user_id='user', id='1'),
+        Event(author='system'),
+    )
+
+  with pytest.raises(ValueError, match="'app_a', not 'app_b'"):
+    await service.list_sessions(app_name='app_b', user_id='user')
+
+
+@pytest.mark.usefixtures('mock_get_api_client')
+async def test_fixed_engine_keeps_first_app_user_state(
+    mock_api_client_instance,
+):
+  """Reject a second app while the original app can still read its user state."""
+  client = mock_api_client_instance
+  client.session_dict.clear()
+  client.event_dict.clear()
+  user_state = {}
+
+  # Model the engine's shared user state at the SDK boundary.
+  async def append_event(**kwargs):
+    await client._append_event(**kwargs)
+    user_state.update(kwargs['config']['actions']['state_delta'])
+
+  async def get_session(name):
+    response = await client._get_session(name)
+    response.session_state = {**response.session_state, **user_state}
+    return response
+
+  client.sessions.events.append.side_effect = append_event
+  client.sessions.get.side_effect = get_session
+  service = mock_vertex_ai_session_service(agent_engine_id='123')
+  first = await service.create_session(app_name='app_a', user_id='user')
+  await service.append_event(
+      first,
+      Event(
+          author='system',
+          actions=EventActions(state_delta={'user:preferred_language': 'fr'}),
+      ),
+  )
+
+  with pytest.raises(ValueError, match="'app_a', not 'app_b'"):
+    await service.create_session(app_name='app_b', user_id='user')
+  loaded = await service.get_session(
+      app_name='app_a', user_id='user', session_id=first.id
+  )
+  listed = await service.list_sessions(app_name='app_a', user_id='user')
+
+  assert loaded.state['user:preferred_language'] == 'fr'
+  assert [session.id for session in listed.sessions] == [first.id]
+  client.sessions.create.assert_awaited_once()
+
+
+@pytest.mark.usefixtures('mock_get_api_client')
+def test_fixed_engine_binds_once_across_event_loop_threads():
+  """Concurrent first calls cannot bind the same service to different apps."""
+  service = mock_vertex_ai_session_service(agent_engine_id='123')
+  barrier = threading.Barrier(2)
+
+  def list_sessions(app_name):
+    barrier.wait(timeout=5)
+    try:
+      asyncio.run(service.list_sessions(app_name=app_name, user_id='user'))
+    except ValueError:
+      return False
+    return True
+
+  with ThreadPoolExecutor(max_workers=2) as executor:
+    results = list(executor.map(list_sessions, ['app_a', 'app_b']))
+
+  assert sorted(results) == [False, True]
+
+
+@pytest.mark.usefixtures('mock_get_api_client')
+async def test_unfixed_engine_allows_distinct_engine_app_names(
+    mock_api_client_instance,
+):
+  """Without a fixed engine, each app still selects its own engine."""
+  service = mock_vertex_ai_session_service()
+
+  await service.list_sessions(app_name='123', user_id='user')
+  await service.list_sessions(
+      app_name=(
+          'projects/test-project/locations/test-location/reasoningEngines/456'
+      ),
+      user_id='user',
+  )
+
+  assert mock_api_client_instance.sessions.list.await_args_list == [
+      mock.call(
+          name='reasoningEngines/123', config={'filter': 'user_id="user"'}
+      ),
+      mock.call(
+          name='reasoningEngines/456', config={'filter': 'user_id="user"'}
+      ),
+  ]
 
 
 class _LegacyShapedClient:

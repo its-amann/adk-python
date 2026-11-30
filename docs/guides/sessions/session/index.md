@@ -177,6 +177,14 @@ to it: `app_name` is not a free-form string there. It must be the reasoning
 engine id or the full `projects/.../locations/.../reasoningEngines/N` resource
 name, unless you pass `agent_engine_id` to the constructor.
 
+With a fixed `agent_engine_id`, the first session operation binds that service
+instance to its `app_name`. Using another app name on the same instance raises
+`ValueError` before accessing the backend. Vertex scopes sessions and user state
+by engine and user, not by `app_name`. To isolate applications, use a separate
+agent engine and service for each application. Creating separate service
+instances that point to the same engine does not isolate their data. The binding
+is local to the service instance and is not a backend access-control boundary.
+
 ## Advanced applications
 
 ### Wiring a service into a Runner
