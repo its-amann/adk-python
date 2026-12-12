@@ -488,8 +488,11 @@ WITH
         NULL
       ) AS tool_call_run_length,
       (
-        event_type = 'LLM_RESPONSE'
-        AND (is_final_llm_response OR NOT turn_has_final_llm_response)
+        (
+          event_type = 'LLM_RESPONSE'
+          AND (is_final_llm_response OR NOT turn_has_final_llm_response)
+        )
+        OR event_type = 'LIVE_USAGE'
       ) AS is_usage_row,
       usage_total,
       usage_prompt,
