@@ -1744,11 +1744,8 @@ class ChatCompletionsResponseHandler:
     chunk_function_call.name = function_call.name
 
     # Add support for gemini's thought_signature.
-    thought_signature = (
-        tool_call.get('extra_content', {})
-        .get('google', {})
-        .get('thought_signature', '')
-    )
+    google_extra = (tool_call.get('extra_content') or {}).get('google') or {}
+    thought_signature = google_extra.get('thought_signature', '')
     if thought_signature:
       if isinstance(thought_signature, str):
         thought_signature = base64.b64decode(thought_signature)

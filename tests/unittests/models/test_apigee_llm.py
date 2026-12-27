@@ -1805,3 +1805,34 @@ async def _sent_tool_description(
     _ = [item async for item in client.generate_content_async(request, False)]
   _, call_kwargs = http_client.post.await_args
   return call_kwargs['json']['tools'][0]['function']['description']
+
+
+@pytest.mark.parametrize('extra_content', [None, {'google': None}])
+@pytest.mark.parametrize('streaming', [False, True])
+def test_tool_call_with_null_extra_content(
+    extra_content: dict[str, None] | None, streaming: bool
+) -> None:
+  """A tool call whose extra_content is null still parses."""
+  message = {
+      'role': 'assistant',
+      'content': None,
+      'tool_calls': [{
+          'index': 0,
+          'id': 'call_1',
+          'type': 'function',
+          'function': {'name': 'get_weather', 'arguments': '{"city": "Pune"}'},
+          'extra_content': extra_content,
+      }],
+  }
+  handler = ChatCompletionsResponseHandler()
+  if streaming:
+    choice = {'index': 0, 'delta': message, 'finish_reason': 'tool_calls'}
+    response = list(handler.process_chunk({'choices': [choice]}))[-1]
+  else:
+    choice = {'index': 0, 'message': message, 'finish_reason': 'tool_calls'}
+    response = handler.process_response({'choices': [choice]})
+
+  function_call = _response_parts(response)[0].function_call
+  assert function_call is not None
+  assert function_call.name == 'get_weather'
+  assert function_call.args == {'city': 'Pune'}
