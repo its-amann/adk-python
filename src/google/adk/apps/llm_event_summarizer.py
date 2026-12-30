@@ -147,13 +147,25 @@ class LlmEventSummarizer(BaseEventsSummarizer):
     limit = self._MAX_TOOL_CONTENT_CHARS
     if len(text) <= limit:
       return text
-    # End at the last space before the limit, so an ID or other value on the
-    # boundary is dropped whole instead of arriving cut short, where it would
-    # look complete. Text without a space in its second half is cut at the
-    # limit as before.
-    cut = text.rfind(' ', limit // 2, limit + 1)
-    if cut == -1:
-      cut = limit
+    # Cut before the last space or str()-escaped newline, tab, or CR in the
+    # second half, including a separator that starts at the limit, so a
+    # complete value is kept and a boundary value is dropped whole. An even
+    # run of backslashes is a literal backslash (C:\\newfile), not a
+    # separator. With no boundary, cut at the limit as before.
+    cut = limit
+    for i in range(limit, limit // 2 - 1, -1):
+      if text[i] == ' ':
+        cut = i
+        break
+      if text[i] == '\\' and i + 1 < len(text) and text[i + 1] in 'ntr':
+        backslashes = 1
+        index = i - 1
+        while index >= 0 and text[index] == '\\':
+          backslashes += 1
+          index -= 1
+        if backslashes % 2:
+          cut = i
+          break
     return f'{text[:cut]}... [truncated {len(text) - cut} chars]'
 
   async def maybe_summarize_events(

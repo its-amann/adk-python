@@ -486,6 +486,36 @@ class TestLlmEventSummarizer(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(truncated.startswith('x' * (limit - 4) + '... [truncated'))
     self.assertIn(f'[truncated {len(text) - (limit - 4)} chars]', truncated)
 
+  def test_truncate_cuts_before_escaped_whitespace(self):
+    limit = self.compactor._MAX_TOOL_CONTENT_CHARS
+    for separator in ('\\n', '\\t', '\\r'):
+      with self.subTest(separator=separator):
+        # A cut at `limit` would land inside B0TEST0018.
+        text = 'x' * (limit - 6) + separator + 'B0TEST0018 more'
+        self.assertEqual(
+            self.compactor._truncate(text),
+            'x' * (limit - 6)
+            + f'... [truncated {len(text) - (limit - 6)} chars]',
+        )
+
+        # A separator that starts at `limit` leaves the preceding value intact.
+        text = 'y' * (limit - 4) + 'KEEP' + separator + 'TAILTAIL'
+        self.assertEqual(
+            self.compactor._truncate(text),
+            'y' * (limit - 4)
+            + 'KEEP'
+            + f'... [truncated {len(text) - limit} chars]',
+        )
+
+    # str() renders C:\newfile as C:\\newfile; the second backslash is not a
+    # newline escape, so the cut stays at the preceding space.
+    text = 'x' * (limit - 10) + ' C:\\\\newfile' + 'Z' * 20
+    self.assertEqual(
+        self.compactor._truncate(text),
+        'x' * (limit - 10)
+        + f'... [truncated {len(text) - (limit - 10)} chars]',
+    )
+
   def test_format_events_for_prompt_truncates_large_tool_response(self):
     limit = self.compactor._MAX_TOOL_CONTENT_CHARS
     large_value = 'x' * (limit + 500)
