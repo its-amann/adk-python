@@ -448,3 +448,34 @@ async def test_run_async_stops_when_sub_agent_sets_end_invocation(request):
   assert len(events) == 1
   assert events[0].author == 'sub_agent_1'
   assert parent_ctx.end_invocation is True
+
+
+@pytest.mark.asyncio
+async def test_before_agent_callback_bypass_does_not_end_loop(request):
+  """Content from before_agent_callback skips one sub-agent, not the loop."""
+
+  def _skip(callback_context):
+    return types.Content(parts=[types.Part(text='skipped')])
+
+  loop_agent = LoopAgent(
+      name='loop_agent',
+      max_iterations=2,
+      sub_agents=[
+          _TestingAgent(name='sub_agent_1', before_agent_callback=_skip),
+          _TestingAgent(name='sub_agent_2'),
+      ],
+  )
+  parent_ctx = await _create_parent_invocation_context(
+      request.function.__name__, loop_agent
+  )
+
+  events = [e async for e in loop_agent.run_async(parent_ctx)]
+
+  assert [e.author for e in events] == [
+      'sub_agent_1',
+      'sub_agent_2',
+      'sub_agent_1',
+      'sub_agent_2',
+  ]
+  assert events[0].content.parts[0].text == 'skipped'
+  assert not parent_ctx.end_invocation

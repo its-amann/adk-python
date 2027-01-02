@@ -318,3 +318,28 @@ async def test_run_async_nested_sequential_propagates_end_invocation(request):
 
   assert [e.author for e in events] == ['inner_stop']
   assert parent_ctx.end_invocation is True
+
+
+@pytest.mark.asyncio
+async def test_before_agent_callback_bypass_does_not_end_sequence(request):
+  """Content from before_agent_callback skips one sub-agent, not the rest."""
+
+  def _skip(callback_context):
+    return types.Content(parts=[types.Part(text='skipped')])
+
+  sequential_agent = SequentialAgent(
+      name='seq_agent',
+      sub_agents=[
+          _TestingAgent(name='sub_agent_1', before_agent_callback=_skip),
+          _TestingAgent(name='sub_agent_2'),
+      ],
+  )
+  parent_ctx = await _create_parent_invocation_context(
+      request.function.__name__, sequential_agent
+  )
+
+  events = [e async for e in sequential_agent.run_async(parent_ctx)]
+
+  assert [e.author for e in events] == ['sub_agent_1', 'sub_agent_2']
+  assert events[0].content.parts[0].text == 'skipped'
+  assert not parent_ctx.end_invocation
